@@ -478,15 +478,13 @@ app.post("/api/wa/send-text", async (req, res) => {
   try {
     const pair = getUserSessions(uid);
     const requestedSlot = req.body?.slot || req.query?.slot || "msg";
-    const targetSession =
-      requestedSlot === "card"
-        ? pair.card
-        : pair.msg.state.status === "ready" && pair.msg.sock
-        ? pair.msg
-        : pair.card;
+    const targetSession = requestedSlot === "card" ? pair.card : pair.msg;
 
     if (targetSession.state.status !== "ready" || !targetSession.sock) {
-      return res.status(409).json({ ok: false, error: `WhatsApp (${uid}) is not connected. Scan QR first.` });
+      return res.status(409).json({
+        ok: false,
+        error: `${requestedSlot === "card" ? "Card WhatsApp (Admin 1)" : "Aashirvad Msg WhatsApp (Admin 2)"} (${uid}) is not connected.`
+      });
     }
     const digits = normalizePhoneDigits(req.body?.phone);
     const text = String(req.body?.text || "").trim();
