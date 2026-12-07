@@ -106,7 +106,7 @@ function getUserLogs(userId = "admin") {
 function pushLog(userId, entry) {
   const list = getUserLogs(userId);
   list.unshift({
-    time: new Date().toLocaleTimeString("en-IN", { hour12: true }),
+    time: new Date().toLocaleTimeString("en-IN", { hour12: true, timeZone: "Asia/Kolkata" }),
     ...entry
   });
   if (list.length > 50) list.length = 50;
