@@ -428,13 +428,14 @@ app.post("/api/wa/send-card", async (req, res) => {
     }
     const caption = String(req.body?.caption || "").trim();
     const onlyCard = Boolean(req.body?.onlyCard);
+    const keepCaption = Boolean(req.body?.keepCaption);
     const filename = String(req.body?.filename || "Aashirvad-Patra.png");
     const labelName = String(req.body?.name || digits);
 
     const cardJid = await cardSession.resolveJid(digits);
     const imgBuf = Buffer.from(cleanB64, "base64");
 
-    const splitToMsgWa = !onlyCard && Boolean(caption) && msgSession.state.status === "ready" && Boolean(msgSession.sock);
+    const splitToMsgWa = !onlyCard && !keepCaption && Boolean(caption) && msgSession.state.status === "ready" && Boolean(msgSession.sock);
 
     const sentCard = await cardSession.sock.sendMessage(cardJid, {
       image: imgBuf,
