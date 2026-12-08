@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y \
     git \
     curl \
     fontconfig \
-    fonts-lohit-gu \
+    fonts-lohit-gujr \
     ca-certificates \
     --no-install-recommends \
     && mkdir -p /usr/share/fonts/truetype/hind-vadodara \
