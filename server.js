@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 import cors from "cors";
 import QRCode from "qrcode";
@@ -9,6 +10,13 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   useMultiFileAuthState
 } from "baileys";
+
+let sharpMod = null;
+try {
+  sharpMod = (await import("sharp")).default;
+} catch {
+  // Optional on local Windows if not installed; required on Render Docker
+}
 
 const PORT = Number(process.env.PORT || process.env.WA_BOT_PORT || 3001);
 const DATA_DIR = process.env.DATA_DIR || ".";
@@ -606,6 +614,241 @@ app.post("/api/email/send", async (req, res) => {
   }
 });
 
+// ===== 24x7 Server-Side Card Renderer & Cloud Auto-Send Cron =====
+const CLOUD_SITE_BASE = (
+  process.env.CLOUD_SITE_BASE ||
+  (process.env.RENDER ? "https://birthday-tracker.varnigraphic.workers.dev" : "")
+).replace(/\/+$/, "");
+
+const DEFAULT_WISH_TEMPLATE = `જય સ્વામિનારાયણ {NAME},\n\nઆપને જન્મદિવસની ખૂબ ખૂબ શુભેચ્છાઓ!\nભગવાન શ્રી સ્વામિનારાયણ આપને નિરામય દીર્ઘ આયુષ્ય અને સુખ-શાંતિ અર્પે તેવી પ્રાર્થના.`;
+
+function escapeXml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function getIstNow() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(now);
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const hh = map.hour === "24" ? "00" : map.hour;
+  return {
+    todayStr: `${map.year}-${map.month}-${map.day}`,
+    hm: `${hh}:${map.minute}`,
+    day: Number(map.day),
+    month: Number(map.month)
+  };
+}
+
+let cachedTemplateBuf = null;
+async function getCardTemplateBuffer() {
+  if (cachedTemplateBuf) return cachedTemplateBuf;
+  const localPath = path.resolve("card-template.jpg");
+  if (fs.existsSync(localPath)) {
+    cachedTemplateBuf = fs.readFileSync(localPath);
+    return cachedTemplateBuf;
+  }
+  if (CLOUD_SITE_BASE) {
+    const res = await fetch(`${CLOUD_SITE_BASE}/card-template.jpg`);
+    if (res.ok) {
+      cachedTemplateBuf = Buffer.from(await res.arrayBuffer());
+      return cachedTemplateBuf;
+    }
+  }
+  return null;
+}
+
+async function renderCardPngServer(name) {
+  const tplBuf = await getCardTemplateBuffer();
+  if (!tplBuf || !sharpMod) return null;
+  const displayName = String(name || "").trim();
+  // Estimate width & auto-scale font size (28 down to 16) to fit cleanly within 320px
+  let fontSize = 28;
+  while (fontSize > 16 && displayName.length * fontSize * 0.62 > 320) {
+    fontSize -= 1;
+  }
+  const svg = `<svg width="791" height="1024" xmlns="http://www.w3.org/2000/svg">
+    <text x="590" y="312" text-anchor="middle" font-family="Hind Vadodara, Lohit Gujarati, Noto Sans Gujarati, sans-serif" font-size="${fontSize}" font-weight="700" fill="#6d1632">${escapeXml(displayName)}</text>
+  </svg>`;
+  return sharpMod(tplBuf)
+    .resize(791, 1024)
+    .composite([{ input: Buffer.from(svg), top: 0, left: 0 }])
+    .png()
+    .toBuffer();
+}
+
+function buildWishTextServer(person, template) {
+  const tpl = typeof template === "string" && template.trim() ? template : DEFAULT_WISH_TEMPLATE;
+  return tpl
+    .replaceAll("{NAME}", person.name || "")
+    .replaceAll("{PHONE}", person.phone || "");
+}
+
+let cloudCronRunning = false;
+async function runCloudAutoSendTick() {
+  if (!CLOUD_SITE_BASE || cloudCronRunning) return;
+  cloudCronRunning = true;
+  try {
+    const ist = getIstNow();
+    // Discover all registered users from D1 + local registry
+    let userIds = Array.from(userSessions.keys());
+    try {
+      const adminSettingsRes = await fetch(`${CLOUD_SITE_BASE}/api/settings?userId=admin`);
+      if (adminSettingsRes.ok) {
+        const adminSettings = await adminSettingsRes.json();
+        if (Array.isArray(adminSettings.usersRegistry)) {
+          for (const u of adminSettings.usersRegistry) {
+            if (u?.id) userIds.push(normalizeUserId(u.id));
+          }
+        }
+      }
+    } catch {
+      // Continue with known sessions
+    }
+    userIds = Array.from(new Set(userIds));
+
+    for (const uid of userIds) {
+      try {
+        const sRes = await fetch(`${CLOUD_SITE_BASE}/api/settings?userId=${encodeURIComponent(uid)}`);
+        if (!sRes.ok) continue;
+        const settings = await sRes.json();
+        const sched = settings?.waSchedule;
+        if (!sched || !sched.enabled) continue;
+
+        const target1 = sched.target === "direct" ? "direct" : "admins";
+        const target2 = sched.msgTarget || "direct";
+        const dueCard = sched.lastSentDate !== ist.todayStr && ist.hm === sched.time;
+        const dueMsg = target2 !== "off" && sched.lastMsgSentDate !== ist.todayStr && ist.hm === (sched.msgTime || sched.time);
+        if (!dueCard && !dueMsg) continue;
+
+        const pair = getUserSessions(uid);
+        const bRes = await fetch(`${CLOUD_SITE_BASE}/api/birthdays?userId=${encodeURIComponent(uid)}`);
+        if (!bRes.ok) continue;
+        const bData = await bRes.json();
+        const todayList = (bData.records || []).filter(
+          (r) => Number(r.day) === ist.day && Number(r.month) === ist.month
+        );
+        if (todayList.length === 0) continue;
+
+        const admins = Array.isArray(settings.admins) ? settings.admins : [];
+        const wishTpl = settings.directWishTemplate || DEFAULT_WISH_TEMPLATE;
+
+        if (dueCard && pair.card.state.status === "ready" && pair.card.sock) {
+          sched.lastSentDate = ist.todayStr;
+          await fetch(`${CLOUD_SITE_BASE}/api/settings`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userId: uid, waSchedule: sched })
+          }).catch(() => {});
+
+          if (target1 === "direct") {
+            for (const person of todayList) {
+              const digits = normalizePhoneDigits(person.phone);
+              if (!digits) continue;
+              try {
+                const imgBuf = await renderCardPngServer(person.name);
+                if (!imgBuf) continue;
+                const jid = await pair.card.resolveJid(digits);
+                await pair.card.sock.sendMessage(jid, {
+                  image: imgBuf,
+                  mimetype: "image/png",
+                  fileName: `${person.name}-Aashirvad-Patra.png`,
+                  caption: ""
+                });
+                pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name}`, ok: true });
+              } catch (err) {
+                pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name}`, ok: false, error: err.message });
+              }
+            }
+          } else {
+            const cardAdmins = admins.filter(
+              (a) => normalizePhoneDigits(a.phone) && (a.mode || "both") !== "msg"
+            );
+            for (const person of todayList) {
+              const imgBuf = await renderCardPngServer(person.name);
+              if (!imgBuf) continue;
+              const caption = person.phone ? `${person.name}\n${person.phone}` : person.name;
+              for (const adm of cardAdmins) {
+                const digits = normalizePhoneDigits(adm.phone);
+                try {
+                  const jid = await pair.card.resolveJid(digits);
+                  await pair.card.sock.sendMessage(jid, {
+                    image: imgBuf,
+                    mimetype: "image/png",
+                    fileName: `${person.name}-Aashirvad-Patra.png`,
+                    caption
+                  });
+                  pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name} -> ${adm.name}`, ok: true });
+                } catch (err) {
+                  pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name} -> ${adm.name}`, ok: false, error: err.message });
+                }
+              }
+            }
+          }
+        }
+
+        if (dueMsg && pair.msg.state.status === "ready" && pair.msg.sock) {
+          sched.lastMsgSentDate = ist.todayStr;
+          await fetch(`${CLOUD_SITE_BASE}/api/settings`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userId: uid, waSchedule: sched })
+          }).catch(() => {});
+
+          if (target2 === "admins") {
+            const msgAdmins = admins.filter(
+              (a) => normalizePhoneDigits(a.phone) && (a.mode || "both") !== "card"
+            );
+            for (const person of todayList) {
+              const text = buildWishTextServer(person, wishTpl);
+              for (const adm of msgAdmins) {
+                const digits = normalizePhoneDigits(adm.phone);
+                try {
+                  const jid = await pair.msg.resolveJid(digits);
+                  await pair.msg.sock.sendMessage(jid, { text });
+                  pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name} -> ${adm.name}`, ok: true });
+                } catch (err) {
+                  pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name} -> ${adm.name}`, ok: false, error: err.message });
+                }
+              }
+            }
+          } else {
+            for (const person of todayList) {
+              const digits = normalizePhoneDigits(person.phone);
+              if (!digits) continue;
+              const text = buildWishTextServer(person, wishTpl);
+              try {
+                const jid = await pair.msg.resolveJid(digits);
+                await pair.msg.sock.sendMessage(jid, { text });
+                pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name}`, ok: true });
+              } catch (err) {
+                pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name}`, ok: false, error: err.message });
+              }
+            }
+          }
+        }
+      } catch (userErr) {
+        console.error(`[AUTO-CRON:${uid}] Error:`, userErr.message);
+      }
+    }
+  } finally {
+    cloudCronRunning = false;
+  }
+}
+
 app.listen(PORT, () => {
   console.log(`[WA-BOT] Multi-User Dual-WhatsApp Baileys API listening on http://localhost:${PORT}`);
   for (const uid of loadRegisteredUsers()) {
@@ -623,4 +866,10 @@ app.listen(PORT, () => {
       }
     }
   }, 60000);
+
+  // 24x7 Cloud Auto-Send Cron (runs every 30s in IST, even when browser/PC is closed)
+  if (CLOUD_SITE_BASE) {
+    console.log(`[AUTO-CRON] 24x7 Cloud Auto-Send enabled against ${CLOUD_SITE_BASE}`);
+    setInterval(runCloudAutoSendTick, 30000);
+  }
 });
