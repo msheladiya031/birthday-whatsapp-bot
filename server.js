@@ -80,6 +80,8 @@ function readEmailConfig(userId = "admin") {
   return null;
 }
 
+const WA_LOGOUT_ALERT_EMAIL = process.env.WA_LOGOUT_ALERT_EMAIL || "studentoffices108@gmail.com";
+
 function createTransporter(cfg) {
   return nodemailer.createTransport({
     host: cfg.host || "smtp.gmail.com",
@@ -90,6 +92,65 @@ function createTransporter(cfg) {
     greetingTimeout: 15000,
     socketTimeout: 45000
   });
+}
+
+async function sendWaLogoutAlertEmail(session, reason, prevNumber = "", cooldownMs = 15 * 60 * 1000, force = false) {
+  const now = Date.now();
+  if (!force && session?.lastLogoutAlertAt && now - session.lastLogoutAlertAt < cooldownMs) {
+    return { ok: false, skipped: true, reason: "cooldown" };
+  }
+  const cfg = readEmailConfig("admin");
+  if (!cfg) {
+    console.warn(`[WA-ALERT] Cannot send logout email to ${WA_LOGOUT_ALERT_EMAIL}: SMTP not configured.`);
+    return { ok: false, error: "SMTP not configured" };
+  }
+  const istTime = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: true });
+  const label = session?.label || "WhatsApp";
+  const siteUrl = process.env.CLOUD_SITE_URL || "https://birthday-tracker.varnigraphic.workers.dev";
+  const subject = `⚠️ WhatsApp Logged Out Alert (${label})`;
+  const text = [
+    `જય સ્વામિનારાયણ,`,
+    ``,
+    `તમારું WhatsApp (${label}) Logout થઈ ગયું છે!`,
+    prevNumber ? `નંબર: +${prevNumber}` : null,
+    `કારણ: ${reason}`,
+    `સમય (IST): ${istTime}`,
+    ``,
+    `કૃપા કરીને નીચેની લિંક ખોલીને ફરીથી QR Code સ્કેન કરો જેથી Auto-Send બંધ ન થાય:`,
+    siteUrl
+  ].filter((l) => l !== null).join("\n");
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:20px;border:1px solid #fecaca;border-radius:12px;background:#fff7f7;">
+      <h2 style="color:#b91c1c;margin:0 0 12px;">⚠️ WhatsApp Logged Out Alert</h2>
+      <p style="font-size:15px;color:#1f2937;margin:0 0 12px;">જય સ્વામિનારાયણ,<br>તમારું <b>${label}</b> હાલમાં <b>Logout</b> થઈ ગયું છે.</p>
+      <table style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:8px;overflow:hidden;margin-bottom:16px;">
+        <tr><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;color:#6b7280;width:130px;">WhatsApp Slot</td><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;font-weight:bold;">${label}</td></tr>
+        ${prevNumber ? `<tr><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;color:#6b7280;">Phone Number</td><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;">+${prevNumber}</td></tr>` : ""}
+        <tr><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;color:#6b7280;">Reason</td><td style="padding:8px 12px;border-bottom:1px solid #f3f4f6;">${reason}</td></tr>
+        <tr><td style="padding:8px 12px;color:#6b7280;">Time (IST)</td><td style="padding:8px 12px;">${istTime}</td></tr>
+      </table>
+      <p style="font-size:14px;color:#374151;margin:0 0 16px;">Auto-Send ચાલુ રાખવા માટે નીચેનું બટન દબાવીને તરત QR Code સ્કેન કરો:</p>
+      <a href="${siteUrl}" style="display:inline-block;background:#dc2626;color:#ffffff;text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:bold;">Open Website &amp; Scan QR</a>
+    </div>
+  `;
+
+  try {
+    const transporter = createTransporter(cfg);
+    const info = await transporter.sendMail({
+      from: cfg.user,
+      to: WA_LOGOUT_ALERT_EMAIL,
+      subject,
+      text,
+      html
+    });
+    if (session) session.lastLogoutAlertAt = now;
+    console.log(`[WA-ALERT] Logout email sent to ${WA_LOGOUT_ALERT_EMAIL} for ${label} (messageId=${info.messageId})`);
+    return { ok: true, to: WA_LOGOUT_ALERT_EMAIL, messageId: info.messageId };
+  } catch (err) {
+    console.error(`[WA-ALERT] Failed to send logout email:`, err.message);
+    return { ok: false, error: err.message };
+  }
 }
 
 function normalizePhoneDigits(phone) {
@@ -191,6 +252,7 @@ function createWaSession(slot, label, authDir, cloudKey) {
     sock: null,
     isStarting: false,
     reconnectTimer: null,
+    lastLogoutAlertAt: 0,
     state: {
       status: "initializing",
       qrDataUrl: null,
@@ -262,6 +324,7 @@ function createWaSession(slot, label, authDir, cloudKey) {
             this.state.status = "ready";
             this.state.qrDataUrl = null;
             this.state.lastError = null;
+            this.lastLogoutAlertAt = 0;
             const rawId = sock?.user?.id || "";
             this.state.accountInfo = {
               pushname: sock?.user?.name || this.label,
@@ -273,6 +336,7 @@ function createWaSession(slot, label, authDir, cloudKey) {
           if (connection === "close") {
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+            const prevNumber = this.state.accountInfo?.number || "";
             this.state.qrDataUrl = null;
             this.state.accountInfo = null;
 
@@ -289,6 +353,11 @@ function createWaSession(slot, label, authDir, cloudKey) {
               this.state.lastError = "Logged out. Click Reconnect to scan QR.";
               fs.rmSync(this.authDir, { recursive: true, force: true });
               console.log(`[WA-BOT:${this.slot}] Logged out.`);
+              sendWaLogoutAlertEmail(
+                this,
+                "WhatsApp Logged Out (Phone થી Logout થયું અથવા Session બંધ થયું)",
+                prevNumber
+              ).catch(() => {});
             }
           }
         });
@@ -540,6 +609,24 @@ app.post("/api/wa/clear-log", (req, res) => {
   res.json({ ok: true });
 });
 
+app.post("/api/wa/test-logout-alert", async (req, res) => {
+  try {
+    const uid = normalizeUserId(req.query?.userId || req.body?.userId);
+    const slot = String(req.query?.slot || req.body?.slot || "card");
+    const session = getSession(uid, slot);
+    const result = await sendWaLogoutAlertEmail(
+      session,
+      "Test Alert — WhatsApp Logout Notification Active છે",
+      session?.state?.accountInfo?.number || "",
+      0,
+      true
+    );
+    res.status(result.ok ? 200 : 500).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get("/api/email/config", (req, res) => {
   const uid = normalizeUserId(req.query?.userId);
   const cfg = readEmailConfig(uid);
@@ -745,6 +832,23 @@ async function runCloudAutoSendTick() {
 
         const admins = Array.isArray(settings.admins) ? settings.admins : [];
         const wishTpl = settings.directWishTemplate || DEFAULT_WISH_TEMPLATE;
+
+        if (dueCard && (pair.card.state.status !== "ready" || !pair.card.sock)) {
+          sendWaLogoutAlertEmail(
+            pair.card,
+            "Scheduled Auto-Send સમયે Card WhatsApp Logged Out / કનેક્ટ નથી (QR સ્કેન બાકી)",
+            "",
+            6 * 60 * 60 * 1000
+          ).catch(() => {});
+        }
+        if (dueMsg && (pair.msg.state.status !== "ready" || !pair.msg.sock)) {
+          sendWaLogoutAlertEmail(
+            pair.msg,
+            "Scheduled Auto-Send સમયે Aashirvad Msg WhatsApp Logged Out / કનેક્ટ નથી (QR સ્કેન બાકી)",
+            "",
+            6 * 60 * 60 * 1000
+          ).catch(() => {});
+        }
 
         if (dueCard && pair.card.state.status === "ready" && pair.card.sock) {
           sched.lastSentDate = ist.todayStr;
