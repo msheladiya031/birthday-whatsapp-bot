@@ -255,7 +255,12 @@ async function getBaileysVersionCached() {
 async function syncCloudAuthNow(cloudKey, authDir) {
   if (!CLOUD_AUTH_BASE) return;
   try {
-    if (!fs.existsSync(`${authDir}/creds.json`)) return;
+    const credsPath = `${authDir}/creds.json`;
+    if (!fs.existsSync(credsPath)) return;
+    const credsRaw = fs.readFileSync(credsPath, "utf-8");
+    const credsParsed = JSON.parse(credsRaw);
+    // Never overwrite a valid D1 session backup with an unregistered / pre-QR creds.json
+    if (!credsParsed?.registered || !credsParsed?.me?.id) return;
     const files = {};
     for (const fname of fs.readdirSync(authDir)) {
       if (fname.endsWith(".json")) {
