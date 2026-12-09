@@ -81,6 +81,10 @@ function readEmailConfig(userId = "admin") {
 }
 
 const WA_LOGOUT_ALERT_EMAIL = process.env.WA_LOGOUT_ALERT_EMAIL || "studentoffices108@gmail.com";
+const APPS_SCRIPT_MAILER_URL =
+  process.env.APPS_SCRIPT_MAILER_URL ||
+  "https://script.google.com/macros/s/AKfycbz5t_cgRF-y5ddBPCvZ0UMlt7G9A42fHjGcQjKJbB-Ks3GhWZcnA9zIIFr6AR6UcHp0/exec";
+const APPS_SCRIPT_MAILER_SECRET = process.env.APPS_SCRIPT_MAILER_SECRET || "sardhardham_alert_2026";
 
 function createTransporter(cfg) {
   return nodemailer.createTransport({
@@ -98,11 +102,6 @@ async function sendWaLogoutAlertEmail(session, reason, prevNumber = "", cooldown
   const now = Date.now();
   if (!force && session?.lastLogoutAlertAt && now - session.lastLogoutAlertAt < cooldownMs) {
     return { ok: false, skipped: true, reason: "cooldown" };
-  }
-  const cfg = readEmailConfig("admin");
-  if (!cfg) {
-    console.warn(`[WA-ALERT] Cannot send logout email to ${WA_LOGOUT_ALERT_EMAIL}: SMTP not configured.`);
-    return { ok: false, error: "SMTP not configured" };
   }
   const istTime = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: true });
   const label = session?.label || "WhatsApp";
@@ -136,6 +135,32 @@ async function sendWaLogoutAlertEmail(session, reason, prevNumber = "", cooldown
   `;
 
   try {
+    if (APPS_SCRIPT_MAILER_URL) {
+      const resp = await fetch(APPS_SCRIPT_MAILER_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        redirect: "follow",
+        body: JSON.stringify({
+          secret: APPS_SCRIPT_MAILER_SECRET,
+          to: WA_LOGOUT_ALERT_EMAIL,
+          subject,
+          text,
+          html
+        })
+      });
+      const bodyText = await resp.text();
+      if (resp.ok) {
+        if (session) session.lastLogoutAlertAt = now;
+        console.log(`[WA-ALERT] Logout email sent via Apps Script to ${WA_LOGOUT_ALERT_EMAIL} for ${label}:`, bodyText);
+        return { ok: true, via: "apps-script", to: WA_LOGOUT_ALERT_EMAIL, response: bodyText };
+      }
+      console.warn(`[WA-ALERT] Apps Script returned HTTP ${resp.status}:`, bodyText.slice(0, 200));
+    }
+
+    const cfg = readEmailConfig("admin");
+    if (!cfg) {
+      return { ok: false, error: "Neither Apps Script nor SMTP succeeded" };
+    }
     const transporter = createTransporter(cfg);
     const info = await transporter.sendMail({
       from: cfg.user,
@@ -145,8 +170,8 @@ async function sendWaLogoutAlertEmail(session, reason, prevNumber = "", cooldown
       html
     });
     if (session) session.lastLogoutAlertAt = now;
-    console.log(`[WA-ALERT] Logout email sent to ${WA_LOGOUT_ALERT_EMAIL} for ${label} (messageId=${info.messageId})`);
-    return { ok: true, to: WA_LOGOUT_ALERT_EMAIL, messageId: info.messageId };
+    console.log(`[WA-ALERT] Logout email sent via SMTP to ${WA_LOGOUT_ALERT_EMAIL} for ${label} (messageId=${info.messageId})`);
+    return { ok: true, via: "smtp", to: WA_LOGOUT_ALERT_EMAIL, messageId: info.messageId };
   } catch (err) {
     console.error(`[WA-ALERT] Failed to send logout email:`, err.message);
     return { ok: false, error: err.message };
