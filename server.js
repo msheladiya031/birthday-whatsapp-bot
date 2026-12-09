@@ -232,30 +232,55 @@ async function restoreAuthFromCloud(cloudKey, authDir) {
   }
 }
 
+let isShuttingDown = false;
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+
+async function getBaileysVersionCached() {
+  const now = Date.now();
+  if (cachedWaVersion && now - cachedWaVersionAt < 6 * 60 * 60 * 1000) {
+    return cachedWaVersion;
+  }
+  try {
+    const { version } = await fetchLatestBaileysVersion();
+    cachedWaVersion = version;
+    cachedWaVersionAt = now;
+    return version;
+  } catch (err) {
+    if (cachedWaVersion) return cachedWaVersion;
+    throw err;
+  }
+}
+
+async function syncCloudAuthNow(cloudKey, authDir) {
+  if (!CLOUD_AUTH_BASE) return;
+  try {
+    if (!fs.existsSync(`${authDir}/creds.json`)) return;
+    const files = {};
+    for (const fname of fs.readdirSync(authDir)) {
+      if (fname.endsWith(".json")) {
+        files[fname] = fs.readFileSync(`${authDir}/${fname}`, "utf-8");
+      }
+    }
+    await fetch(`${CLOUD_AUTH_BASE}/${encodeURIComponent(cloudKey)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data: files })
+    });
+  } catch {
+    // Retry on next creds.update
+  }
+}
+
 const cloudSyncTimers = new Map();
 function scheduleCloudAuthSync(cloudKey, authDir) {
   if (!CLOUD_AUTH_BASE) return;
   clearTimeout(cloudSyncTimers.get(cloudKey));
   cloudSyncTimers.set(
     cloudKey,
-    setTimeout(async () => {
-      try {
-        if (!fs.existsSync(`${authDir}/creds.json`)) return;
-        const files = {};
-        for (const fname of fs.readdirSync(authDir)) {
-          if (fname.endsWith(".json")) {
-            files[fname] = fs.readFileSync(`${authDir}/${fname}`, "utf-8");
-          }
-        }
-        await fetch(`${CLOUD_AUTH_BASE}/${encodeURIComponent(cloudKey)}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ data: files })
-        });
-      } catch {
-        // Retry on next creds.update
-      }
-    }, 3000)
+    setTimeout(() => {
+      syncCloudAuthNow(cloudKey, authDir);
+    }, 500)
   );
 }
 
@@ -278,6 +303,7 @@ function createWaSession(slot, label, authDir, cloudKey) {
     isStarting: false,
     reconnectTimer: null,
     lastLogoutAlertAt: 0,
+    lastStateChangeAt: Date.now(),
     state: {
       status: "initializing",
       qrDataUrl: null,
@@ -300,16 +326,26 @@ function createWaSession(slot, label, authDir, cloudKey) {
       return jid;
     },
     async start() {
-      if (this.isStarting) return;
+      if (this.isStarting || isShuttingDown) return;
       this.isStarting = true;
       clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.lastStateChangeAt = Date.now();
       this.state.status = "initializing";
       this.state.lastError = null;
 
       try {
+        if (this.sock) {
+          try {
+            this.sock.end(undefined);
+          } catch {
+            // Ignore
+          }
+          this.sock = null;
+        }
         await restoreAuthFromCloud(this.cloudKey, this.authDir);
         const { state: authState, saveCreds } = await useMultiFileAuthState(this.authDir);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await getBaileysVersionCached();
 
         const sock = makeWASocket({
           version,
@@ -339,6 +375,7 @@ function createWaSession(slot, label, authDir, cloudKey) {
               this.state.qrDataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
               this.state.status = "qr";
               this.state.lastError = null;
+              this.lastStateChangeAt = Date.now();
               console.log(`[WA-BOT:${this.slot}] QR code ready for scan.`);
             } catch (err) {
               this.state.lastError = err.message;
@@ -350,15 +387,19 @@ function createWaSession(slot, label, authDir, cloudKey) {
             this.state.qrDataUrl = null;
             this.state.lastError = null;
             this.lastLogoutAlertAt = 0;
+            this.lastStateChangeAt = Date.now();
             const rawId = sock?.user?.id || "";
             this.state.accountInfo = {
               pushname: sock?.user?.name || this.label,
               number: rawId.split(":")[0].split("@")[0]
             };
+            syncCloudAuthNow(this.cloudKey, this.authDir).catch(() => {});
             console.log(`[WA-BOT:${this.slot}] Connected as:`, this.state.accountInfo.number, this.state.accountInfo.pushname);
           }
 
           if (connection === "close") {
+            this.lastStateChangeAt = Date.now();
+            if (isShuttingDown) return;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
             const prevNumber = this.state.accountInfo?.number || "";
@@ -366,17 +407,20 @@ function createWaSession(slot, label, authDir, cloudKey) {
             this.state.accountInfo = null;
 
             if (shouldReconnect) {
+              const delayMs = statusCode === DisconnectReason.connectionReplaced ? 10000 : 2500;
               this.state.status = "initializing";
               this.state.lastError = "Reconnecting...";
-              console.log(`[WA-BOT:${this.slot}] Connection closed, reconnecting in 2s...`, statusCode);
+              console.log(`[WA-BOT:${this.slot}] Connection closed (${statusCode}), reconnecting in ${delayMs}ms...`);
               this.reconnectTimer = setTimeout(() => {
+                this.reconnectTimer = null;
                 this.isStarting = false;
                 this.start();
-              }, 2000);
+              }, delayMs);
             } else {
               this.state.status = "disconnected";
               this.state.lastError = "Logged out. Click Reconnect to scan QR.";
               fs.rmSync(this.authDir, { recursive: true, force: true });
+              await clearCloudAuth(this.cloudKey);
               console.log(`[WA-BOT:${this.slot}] Logged out.`);
               sendWaLogoutAlertEmail(
                 this,
@@ -898,6 +942,7 @@ async function runCloudAutoSendTick() {
                   caption: ""
                 });
                 pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name}`, ok: true });
+                await new Promise((r) => setTimeout(r, 1800));
               } catch (err) {
                 pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name}`, ok: false, error: err.message });
               }
@@ -921,6 +966,7 @@ async function runCloudAutoSendTick() {
                     caption
                   });
                   pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name} -> ${adm.name}`, ok: true });
+                  await new Promise((r) => setTimeout(r, 1800));
                 } catch (err) {
                   pushLog(uid, { to: digits, name: `[Auto-Card] ${person.name} -> ${adm.name}`, ok: false, error: err.message });
                 }
@@ -949,6 +995,7 @@ async function runCloudAutoSendTick() {
                   const jid = await pair.msg.resolveJid(digits);
                   await pair.msg.sock.sendMessage(jid, { text });
                   pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name} -> ${adm.name}`, ok: true });
+                  await new Promise((r) => setTimeout(r, 1800));
                 } catch (err) {
                   pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name} -> ${adm.name}`, ok: false, error: err.message });
                 }
@@ -963,6 +1010,7 @@ async function runCloudAutoSendTick() {
                 const jid = await pair.msg.resolveJid(digits);
                 await pair.msg.sock.sendMessage(jid, { text });
                 pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name}`, ok: true });
+                await new Promise((r) => setTimeout(r, 1800));
               } catch (err) {
                 pushLog(uid, { to: digits, name: `[Auto-Msg] ${person.name}`, ok: false, error: err.message });
               }
@@ -984,17 +1032,48 @@ app.listen(PORT, () => {
     getUserSessions(uid);
   }
 
-  // Watchdog: keep all users' sessions alive and auto-recover from transient network drops
+  // Watchdog: keep all users' sessions alive and auto-recover only if truly stuck > 90s
   setInterval(() => {
+    if (isShuttingDown) return;
+    const now = Date.now();
     for (const pair of userSessions.values()) {
       for (const s of [pair.card, pair.msg]) {
-        if ((s.state.status === "error" || s.state.status === "initializing") && !s.isStarting) {
+        if (
+          (s.state.status === "error" || s.state.status === "initializing") &&
+          !s.isStarting &&
+          !s.reconnectTimer &&
+          now - (s.lastStateChangeAt || 0) > 90000
+        ) {
           console.log(`[WA-BOT:${s.label}] Watchdog recovering stuck session (${s.state.status})...`);
           s.start();
         }
       }
     }
   }, 60000);
+
+  // Graceful shutdown: flush auth keys to Cloudflare D1 and close sockets cleanly without logout
+  async function gracefulShutdown(signal) {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[WA-BOT] Received ${signal}, flushing sessions to D1 and closing sockets...`);
+    const flushPromises = [];
+    for (const pair of userSessions.values()) {
+      for (const s of [pair.card, pair.msg]) {
+        clearTimeout(s.reconnectTimer);
+        s.reconnectTimer = null;
+        flushPromises.push(syncCloudAuthNow(s.cloudKey, s.authDir));
+        try {
+          if (s.sock) s.sock.end(undefined);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    await Promise.race([Promise.allSettled(flushPromises), new Promise((r) => setTimeout(r, 2500))]);
+    process.exit(0);
+  }
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
   // 24x7 Cloud Auto-Send Cron (runs every 30s in IST, even when browser/PC is closed)
   if (CLOUD_SITE_BASE) {
