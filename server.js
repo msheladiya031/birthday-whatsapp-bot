@@ -83,7 +83,7 @@ function readEmailConfig(userId = "admin") {
 const WA_LOGOUT_ALERT_EMAIL = process.env.WA_LOGOUT_ALERT_EMAIL || "studentoffices108@gmail.com";
 const APPS_SCRIPT_MAILER_URL =
   process.env.APPS_SCRIPT_MAILER_URL ||
-  "https://script.google.com/macros/s/AKfycbz5t_cgRF-y5ddBPCvZ0UMlt7G9A42fHjGcQjKJbB-Ks3GhWZcnA9zIIFr6AR6UcHp0/exec";
+  "https://script.google.com/macros/s/AKfycbxe89l2t00HQn0bdWGtnokV3Xcmfv6h3LSKRJIZRZ2jRxRA78QM3nqq7YRn1-rivu--/exec";
 const APPS_SCRIPT_MAILER_SECRET = process.env.APPS_SCRIPT_MAILER_SECRET || "sardhardham_alert_2026";
 
 function createTransporter(cfg) {
